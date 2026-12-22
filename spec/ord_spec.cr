@@ -97,4 +97,172 @@ describe "Arrow Comparison & Distinct Kernels" do
       arr.release
     end
   end
+
+  it "performs word-wise Boolean comparisons (array & scalar, aligned & sliced) across all operators" do
+    with_checked_pool do |pool|
+      n = 140
+      a_full = Arrow::BooleanArray.from_nullable(Array(Bool?).new(n) { |i| i % 7 == 0 ? nil : i.even? }, pool: pool)
+      b_full = Arrow::BooleanArray.from_nullable(Array(Bool?).new(n) { |i| i % 11 == 0 ? nil : (i % 3 == 0) }, pool: pool)
+      a = a_full.slice(3, 130)
+      b = b_full.slice(5, 130)
+
+      [K::ComparisonOp::Eq, K::ComparisonOp::Neq, K::ComparisonOp::Lt, K::ComparisonOp::Lte, K::ComparisonOp::Gt, K::ComparisonOp::Gte].each do |op|
+        res = K.compare(a, b, op, pool)
+        130.times do |i|
+          av = a[i]
+          bv = b[i]
+          if av.nil? || bv.nil?
+            res[i].should be_nil
+          else
+            exp = case op
+                  when .eq?  then av == bv
+                  when .neq? then av != bv
+                  when .lt?  then !av && bv
+                  when .lte? then !av || bv
+                  when .gt?  then av && !bv
+                  else            av || !bv
+                  end
+            res[i].should eq(exp)
+          end
+        end
+        res.release
+
+        [true, false].each do |sc|
+          sres = K.compare_scalar(a, sc, op, pool)
+          130.times do |i|
+            av = a[i]
+            if av.nil?
+              sres[i].should be_nil
+            else
+              exp = case op
+                    when .eq?  then av == sc
+                    when .neq? then av != sc
+                    when .lt?  then !av && sc
+                    when .lte? then !av || sc
+                    when .gt?  then av && !sc
+                    else            av || !sc
+                    end
+              sres[i].should eq(exp)
+            end
+          end
+          sres.release
+        end
+      end
+
+      b.release
+      a.release
+      b_full.release
+      a_full.release
+    end
+  end
+
+  it "uses prefix-accelerated ordering for Utf8View and BinaryView including short and embedded-NUL payloads" do
+    with_checked_pool do |pool|
+      b1 = Arrow::BinaryViewArray.from_nullable([
+        Bytes.empty,
+        Bytes[0x00],
+        Bytes[0x00, 0x01],
+        Bytes[0x61, 0x62, 0x63],
+        Bytes[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x01],
+        nil,
+      ], pool: pool)
+      b2 = Arrow::BinaryViewArray.from_nullable([
+        Bytes[0x00],
+        Bytes[0x00, 0x00],
+        Bytes[0x00, 0x00, 0x00, 0x00, 0x01],
+        Bytes[0x61, 0x62, 0x63, 0x00, 0x64],
+        Bytes[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x02],
+        Bytes[0x00],
+      ], pool: pool)
+
+      lt = K.compare(b1, b2, K::ComparisonOp::Lt, pool)
+      lt.to_a.should eq([true, true, false, true, true, nil])
+      lt.release
+
+      gte = K.compare(b1, b2, K::ComparisonOp::Gte, pool)
+      gte.to_a.should eq([false, false, true, false, false, nil])
+      gte.release
+
+      sc_lt = K.compare_binary_scalar(b1, Bytes[0x00, 0x01], K::ComparisonOp::Lt, pool)
+      sc_lt.to_a.should eq([true, true, false, false, false, nil])
+      sc_lt.release
+
+      sc_eq = K.compare_binary_scalar(
+        b1,
+        Bytes[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x01],
+        K::ComparisonOp::Eq,
+        pool
+      )
+      sc_eq.to_a.should eq([false, false, false, false, true, nil])
+      sc_eq.release
+
+      b2.release
+      b1.release
+    end
+  end
+
+  it "handles dictionary value-level nulls and nested List/Struct/Map arrays in is_distinct_from" do
+    with_checked_pool do |pool|
+      # Dictionary with value-level null at dict index 1
+      dvals1 = Arrow::Utf8ViewArray.from_nullable(["a", nil, "b"], pool: pool)
+      dkeys1 = Arrow::Int32Array.from_nullable([0_i32, 1_i32, nil, 2_i32], pool: pool)
+      dict1 = Arrow::DictionaryArray.new(dkeys1, dvals1)
+
+      dvals2 = Arrow::Utf8ViewArray.from_nullable(["a", nil, "b"], pool: pool)
+      dkeys2 = Arrow::Int32Array.from_nullable([0_i32, nil, 1_i32, 1_i32], pool: pool)
+      dict2 = Arrow::DictionaryArray.new(dkeys2, dvals2)
+
+      # Row 0: "a" vs "a" -> false; Row 1: val-null vs key-null -> false; Row 2: key-null vs val-null -> false; Row 3: "b" vs val-null -> true
+      d_res = K.is_distinct_from(dict1, dict2, pool)
+      d_res.to_a.should eq([false, false, false, true])
+      d_res.release
+      dict2.release
+      dict1.release
+
+      # ListArray
+      l1 = Arrow::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64], [] of Int64], pool: pool)
+      l2 = Arrow::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64, 4_i64], [] of Int64], pool: pool)
+      ld = K.is_distinct_from(l1, l2, pool)
+      ld.to_a.should eq([false, false, true, false])
+      ld.release
+      l2.release
+      l1.release
+
+      # StructArray
+      st1 = Arrow::StructArray.new(
+        ["x", "y"],
+        [
+          Arrow::Int64Array.from_nullable([1_i64, nil, 3_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["a", "b", nil], pool: pool),
+        ] of Arrow::ColumnArray
+      )
+      st2 = Arrow::StructArray.new(
+        ["x", "y"],
+        [
+          Arrow::Int64Array.from_nullable([1_i64, nil, 3_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["a", "c", nil], pool: pool),
+        ] of Arrow::ColumnArray
+      )
+      sd = K.is_not_distinct_from(st1, st2, pool)
+      sd.to_a.should eq([true, false, true])
+      sd.release
+      st2.release
+      st1.release
+
+      # MapArray
+      mb1 = Arrow::MapArrayBuilder.new(2, pool: pool)
+      mb1.append_map(1)
+      mb1.append_null
+      m1 = mb1.finish(Arrow::Utf8ViewArray.from_values(["k"], pool: pool), Arrow::Int64Array.from_values([10_i64], pool: pool))
+      mb2 = Arrow::MapArrayBuilder.new(2, pool: pool)
+      mb2.append_map(1)
+      mb2.append_null
+      m2 = mb2.finish(Arrow::Utf8ViewArray.from_values(["k"], pool: pool), Arrow::Int64Array.from_values([20_i64], pool: pool))
+      md = K.is_distinct_from(m1, m2, pool)
+      md.to_a.should eq([true, false])
+      md.release
+      m2.release
+      m1.release
+    end
+  end
 end
