@@ -1,0 +1,17 @@
+name: arrow-ord
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Vectorized Apache Arrow comparison and SQL IS [NOT] DISTINCT FROM kernels
+  for Crystal.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
