@@ -612,6 +612,159 @@ module Arrow
       lb.size <=> target.size
     end
 
+    @[AlwaysInline]
+    private def view_bytes_equal_fast?(
+      lv : StringView,
+      rv : StringView,
+      l_bptrs : Pointer(Pointer(UInt8)),
+      r_bptrs : Pointer(Pointer(UInt8)),
+    ) : Bool
+      return false unless lv.length == rv.length && lv.prefix == rv.prefix
+      if lv.length <= StringView::INLINE_MAX_LEN
+        lv.word_a == rv.word_a && lv.word_b == rv.word_b
+      else
+        lp = l_bptrs[lv.buffer_index] + lv.buffer_offset + 4
+        rp = r_bptrs[rv.buffer_index] + rv.buffer_offset + 4
+        AlignedLibC.memcmp(lp.as(Void*), rp.as(Void*), (lv.length - 4).to_u64) == 0
+      end
+    end
+
+    @[AlwaysInline]
+    private def view_bytes_cmp_fast(
+      lv_ptr : Pointer(StringView),
+      rv_ptr : Pointer(StringView),
+      l_bptrs : Pointer(Pointer(UInt8)),
+      r_bptrs : Pointer(Pointer(UInt8)),
+    ) : Int32
+      lv = lv_ptr.value
+      rv = rv_ptr.value
+      l_be = prefix_to_be(lv.prefix)
+      r_be = prefix_to_be(rv.prefix)
+      return l_be < r_be ? -1 : 1 if l_be != r_be
+      llen = lv.length
+      rlen = rv.length
+      if llen <= StringView::INLINE_MAX_LEN && rlen <= StringView::INLINE_MAX_LEN
+        la = prefix_to_be(lv.word_a.to_u32!)
+        ra = prefix_to_be(rv.word_a.to_u32!)
+        return la < ra ? -1 : 1 if la != ra
+        lb = prefix_to_be(lv.word_b.to_u32!)
+        rb = prefix_to_be(rv.word_b.to_u32!)
+        return lb < rb ? -1 : 1 if lb != rb
+        return llen <=> rlen
+      end
+      min_len = llen < rlen ? llen : rlen
+      if min_len > 4
+        lp = llen <= StringView::INLINE_MAX_LEN ? (lv_ptr.as(Pointer(UInt8)) + 8) : (l_bptrs[lv.buffer_index] + lv.buffer_offset + 4)
+        rp = rlen <= StringView::INLINE_MAX_LEN ? (rv_ptr.as(Pointer(UInt8)) + 8) : (r_bptrs[rv.buffer_index] + rv.buffer_offset + 4)
+        cmp = AlignedLibC.memcmp(lp.as(Void*), rp.as(Void*), (min_len - 4).to_u64)
+        return cmp if cmp != 0
+      end
+      llen <=> rlen
+    end
+
+    @[AlwaysInline]
+    private def view_scalar_cmp_fast(
+      lv_ptr : Pointer(StringView),
+      l_bptrs : Pointer(Pointer(UInt8)),
+      target_ptr : Pointer(UInt8),
+      target_len : Int32,
+      target_prefix_be : UInt32,
+      target_word_a_be : UInt32,
+      target_word_b_be : UInt32,
+    ) : Int32
+      lv = lv_ptr.value
+      l_be = prefix_to_be(lv.prefix)
+      return l_be < target_prefix_be ? -1 : 1 if l_be != target_prefix_be
+      llen = lv.length
+      if llen <= StringView::INLINE_MAX_LEN && target_len <= StringView::INLINE_MAX_LEN
+        la = prefix_to_be(lv.word_a.to_u32!)
+        return la < target_word_a_be ? -1 : 1 if la != target_word_a_be
+        lb = prefix_to_be(lv.word_b.to_u32!)
+        return lb < target_word_b_be ? -1 : 1 if lb != target_word_b_be
+        return llen <=> target_len
+      end
+      min_len = llen < target_len ? llen : target_len
+      if min_len > 4
+        lp = llen <= StringView::INLINE_MAX_LEN ? (lv_ptr.as(Pointer(UInt8)) + 8) : (l_bptrs[lv.buffer_index] + lv.buffer_offset + 4)
+        cmp = AlignedLibC.memcmp(lp.as(Void*), (target_ptr + 4).as(Void*), (min_len - 4).to_u64)
+        return cmp if cmp != 0
+      end
+      llen <=> target_len
+    end
+
+    private def pack_view_compare(
+      len : Int32,
+      out_words : Pointer(UInt64),
+      lv_valid : ValidityBitmap?,
+      rv_valid : ValidityBitmap?,
+      &
+    ) : Nil
+      full_words = len >> 6
+      rem = len & 63
+      if lv_valid.nil? && rv_valid.nil?
+        full_words.times do |w|
+          base = w << 6
+          word = 0_u64
+          64.times do |bit|
+            word |= (yield(base + bit) ? 1_u64 : 0_u64) << bit
+          end
+          out_words[w] = word
+        end
+        if rem > 0
+          base = full_words << 6
+          word = 0_u64
+          rem.times do |bit|
+            word |= (yield(base + bit) ? 1_u64 : 0_u64) << bit
+          end
+          out_words[full_words] = word
+        end
+      else
+        ln_ptr = lv_valid.try(&.buffer.data_ptr)
+        ln_len = lv_valid ? lv_valid.buffer.byte_length : 0_i64
+        ln_off = lv_valid ? lv_valid.bit_offset.to_i64 : 0_i64
+        rn_ptr = rv_valid.try(&.buffer.data_ptr)
+        rn_len = rv_valid ? rv_valid.buffer.byte_length : 0_i64
+        rn_off = rv_valid ? rv_valid.bit_offset.to_i64 : 0_i64
+
+        full_words.times do |w|
+          base = w << 6
+          bo = base.to_i64
+          vw = (ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bo) : UInt64::MAX) &
+               (rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bo) : UInt64::MAX)
+          next if vw == 0_u64
+          word = 0_u64
+          if vw == UInt64::MAX
+            64.times do |bit|
+              word |= (yield(base + bit) ? 1_u64 : 0_u64) << bit
+            end
+          else
+            m = vw
+            while m != 0_u64
+              tz = m.trailing_zeros_count
+              word |= (yield(base + tz) ? 1_u64 : 0_u64) << tz
+              m &= m - 1_u64
+            end
+          end
+          out_words[w] = word
+        end
+        if rem > 0
+          base = full_words << 6
+          bo = base.to_i64
+          vw = (ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bo) : UInt64::MAX) &
+               (rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bo) : UInt64::MAX) &
+               ((1_u64 << rem) - 1_u64)
+          word = 0_u64
+          m = vw
+          while m != 0_u64
+            tz = m.trailing_zeros_count
+            word |= (yield(base + tz) ? 1_u64 : 0_u64) << tz
+            m &= m - 1_u64
+          end
+          out_words[full_words] = word
+        end
+      end
+    end
+
     private def compare_view_arrays(
       left : Utf8ViewArray | BinaryViewArray,
       right : Utf8ViewArray | BinaryViewArray,
@@ -626,73 +779,29 @@ module Arrow
       val_bm : ValidityBitmap? = nil
       out_valid : ValidityBitmap? = nil
       begin
-        val_ptr = val_buf.data_ptr
+        out_words = val_buf.as_ptr(UInt64)
         lv_ptr = left.views_ptr
         rv_ptr = right.views_ptr
         lv_valid = left.validity
         rv_valid = right.validity
-        has_nulls = !lv_valid.nil? || !rv_valid.nil?
+        l_bufs = left.data_buffers.empty? ? nil : left.data_buffers.map(&.data_ptr)
+        r_bufs = right.data_buffers.empty? ? nil : right.data_buffers.map(&.data_ptr)
+        l_bptrs = l_bufs ? l_bufs.to_unsafe : Pointer(Pointer(UInt8)).null
+        r_bptrs = r_bufs ? r_bufs.to_unsafe : Pointer(Pointer(UInt8)).null
 
-        if has_nulls
-          case op
-          when .eq?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_equal?(left, lv_ptr[i], i, right, rv_ptr[i], i)
-            end
-          when .neq?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) unless view_bytes_equal?(left, lv_ptr[i], i, right, rv_ptr[i], i)
-            end
-          when .lt?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) < 0
-            end
-          when .lte?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) <= 0
-            end
-          when .gt?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) > 0
-            end
-          when .gte?
-            len.times do |i|
-              next if (lv_valid && lv_valid.null?(i)) || (rv_valid && rv_valid.null?(i))
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) >= 0
-            end
-          end
-        else
-          case op
-          when .eq?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_equal?(left, lv_ptr[i], i, right, rv_ptr[i], i)
-            end
-          when .neq?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) unless view_bytes_equal?(left, lv_ptr[i], i, right, rv_ptr[i], i)
-            end
-          when .lt?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) < 0
-            end
-          when .lte?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) <= 0
-            end
-          when .gt?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) > 0
-            end
-          when .gte?
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_bytes_cmp(left, lv_ptr[i], i, right, rv_ptr[i], i) >= 0
-            end
-          end
+        case op
+        when .eq?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| view_bytes_equal_fast?(lv_ptr[i], rv_ptr[i], l_bptrs, r_bptrs) }
+        when .neq?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| !view_bytes_equal_fast?(lv_ptr[i], rv_ptr[i], l_bptrs, r_bptrs) }
+        when .lt?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| view_bytes_cmp_fast(lv_ptr + i, rv_ptr + i, l_bptrs, r_bptrs) < 0 }
+        when .lte?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| view_bytes_cmp_fast(lv_ptr + i, rv_ptr + i, l_bptrs, r_bptrs) <= 0 }
+        when .gt?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| view_bytes_cmp_fast(lv_ptr + i, rv_ptr + i, l_bptrs, r_bptrs) > 0 }
+        when .gte?
+          pack_view_compare(len, out_words, lv_valid, rv_valid) { |i| view_bytes_cmp_fast(lv_ptr + i, rv_ptr + i, l_bptrs, r_bptrs) >= 0 }
         end
 
         out_valid = ValidityBitmap.combine(lv_valid, rv_valid, pool)
@@ -721,136 +830,81 @@ module Arrow
       val_bm : ValidityBitmap? = nil
       out_valid : ValidityBitmap? = nil
       begin
-        val_ptr = val_buf.data_ptr
+        out_words = val_buf.as_ptr(UInt64)
         lv_ptr = left.views_ptr
         lv_valid = left.validity
         target_len = target.size
+        target_ptr = target.to_unsafe
+        l_bufs = left.data_buffers.empty? ? nil : left.data_buffers.map(&.data_ptr)
+        l_bptrs = l_bufs ? l_bufs.to_unsafe : Pointer(Pointer(UInt8)).null
 
         target_prefix = 0_u32
+        target_wa = 0_u32
+        target_wb = 0_u32
         if target_len > 0
           copy_len = target_len < 4 ? target_len : 4
-          Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target.to_unsafe.as(Void*), copy_len.to_u64, false)
+          Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target_ptr.as(Void*), copy_len.to_u64, false)
+        end
+        if target_len <= StringView::INLINE_MAX_LEN
+          if target_len > 4
+            c1 = target_len < 8 ? (target_len - 4) : 4
+            Intrinsics.memcpy(pointerof(target_wa).as(Void*), (target_ptr + 4).as(Void*), c1.to_u64, false)
+          end
+          if target_len > 8
+            c2 = target_len - 8
+            Intrinsics.memcpy(pointerof(target_wb).as(Void*), (target_ptr + 8).as(Void*), c2.to_u64, false)
+          end
         end
         target_prefix_be = prefix_to_be(target_prefix)
+        target_wa_be = prefix_to_be(target_wa)
+        target_wb_be = prefix_to_be(target_wb)
 
         case op
         when .eq?
           if target_len <= StringView::INLINE_MAX_LEN
-            tv = StringView.make_inline(target.to_unsafe, target_len)
-            if lv_valid
-              len.times do |i|
-                next if lv_valid.null?(i)
-                v = lv_ptr[i]
-                if v.length == tv.length && v.prefix == tv.prefix && v.word_a == tv.word_a && v.word_b == tv.word_b
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            else
-              len.times do |i|
-                v = lv_ptr[i]
-                if v.length == tv.length && v.prefix == tv.prefix && v.word_a == tv.word_a && v.word_b == tv.word_b
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            end
+            tv = StringView.make_inline(target_ptr, target_len)
+            tv128 = pointerof(tv).as(Pointer(UInt128)).value
+            lv128 = left.views.as_ptr(UInt128)
+            pack_view_compare(len, out_words, lv_valid, nil) { |i| lv128[i] == tv128 }
           else
-            if lv_valid
-              len.times do |i|
-                next if lv_valid.null?(i)
-                v = lv_ptr[i]
-                if v.length == target_len && v.prefix == target_prefix && left.raw_equals_bytes?(i, target)
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            else
-              len.times do |i|
-                v = lv_ptr[i]
-                if v.length == target_len && v.prefix == target_prefix && left.raw_equals_bytes?(i, target)
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
+            tail_len = (target_len - 4).to_u64
+            target_tail = (target_ptr + 4).as(Void*)
+            pack_view_compare(len, out_words, lv_valid, nil) do |i|
+              v = lv_ptr[i]
+              v.length == target_len && v.prefix == target_prefix &&
+                AlignedLibC.memcmp((l_bptrs[v.buffer_index] + v.buffer_offset + 4).as(Void*), target_tail, tail_len) == 0
             end
           end
         when .neq?
           if target_len <= StringView::INLINE_MAX_LEN
-            tv = StringView.make_inline(target.to_unsafe, target_len)
-            if lv_valid
-              len.times do |i|
-                next if lv_valid.null?(i)
-                v = lv_ptr[i]
-                unless v.length == tv.length && v.prefix == tv.prefix && v.word_a == tv.word_a && v.word_b == tv.word_b
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            else
-              len.times do |i|
-                v = lv_ptr[i]
-                unless v.length == tv.length && v.prefix == tv.prefix && v.word_a == tv.word_a && v.word_b == tv.word_b
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            end
+            tv = StringView.make_inline(target_ptr, target_len)
+            tv128 = pointerof(tv).as(Pointer(UInt128)).value
+            lv128 = left.views.as_ptr(UInt128)
+            pack_view_compare(len, out_words, lv_valid, nil) { |i| lv128[i] != tv128 }
           else
-            if lv_valid
-              len.times do |i|
-                next if lv_valid.null?(i)
-                v = lv_ptr[i]
-                unless v.length == target_len && v.prefix == target_prefix && left.raw_equals_bytes?(i, target)
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
-            else
-              len.times do |i|
-                v = lv_ptr[i]
-                unless v.length == target_len && v.prefix == target_prefix && left.raw_equals_bytes?(i, target)
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7))
-                end
-              end
+            tail_len = (target_len - 4).to_u64
+            target_tail = (target_ptr + 4).as(Void*)
+            pack_view_compare(len, out_words, lv_valid, nil) do |i|
+              v = lv_ptr[i]
+              !(v.length == target_len && v.prefix == target_prefix &&
+                AlignedLibC.memcmp((l_bptrs[v.buffer_index] + v.buffer_offset + 4).as(Void*), target_tail, tail_len) == 0)
             end
           end
         when .lt?
-          if lv_valid
-            len.times do |i|
-              next if lv_valid.null?(i)
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) < 0
-            end
-          else
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) < 0
-            end
+          pack_view_compare(len, out_words, lv_valid, nil) do |i|
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) < 0
           end
         when .lte?
-          if lv_valid
-            len.times do |i|
-              next if lv_valid.null?(i)
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) <= 0
-            end
-          else
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) <= 0
-            end
+          pack_view_compare(len, out_words, lv_valid, nil) do |i|
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) <= 0
           end
         when .gt?
-          if lv_valid
-            len.times do |i|
-              next if lv_valid.null?(i)
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) > 0
-            end
-          else
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) > 0
-            end
+          pack_view_compare(len, out_words, lv_valid, nil) do |i|
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) > 0
           end
         when .gte?
-          if lv_valid
-            len.times do |i|
-              next if lv_valid.null?(i)
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) >= 0
-            end
-          else
-            len.times do |i|
-              val_ptr[i >> 3] |= (1_u8 << (i & 7)) if view_scalar_cmp(left, lv_ptr[i], i, target, target_prefix_be) >= 0
-            end
+          pack_view_compare(len, out_words, lv_valid, nil) do |i|
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) >= 0
           end
         end
 
@@ -970,24 +1024,75 @@ module Arrow
         return
       end
 
-      val_ptr = val_buf.data_ptr
-      len.times do |i|
-        ln = !lv.nil? && lv.null?(i)
-        rn = !rv.nil? && rv.null?(i)
-        same = if ln && rn
-                 true
-               elsif ln || rn
-                 false
+      # Word-wise 64-bit nullable distinct/not-distinct:
+      # same_w = (~ln_w & ~rn_w) | (ln_w & rn_w & eq_w)
+      full_words = len >> 6
+      rem = len & 63
+      ln_buf = lv.try(&.buffer)
+      rn_buf = rv.try(&.buffer)
+      aligned_n = (lv.nil? || (lv.bit_offset == 0 && ln_buf.not_nil!.byte_length >= full_words.to_i64 * 8_i64 && (ln_buf.not_nil!.data_ptr.address & 7_u64) == 0_u64)) &&
+                  (rv.nil? || (rv.bit_offset == 0 && rn_buf.not_nil!.byte_length >= full_words.to_i64 * 8_i64 && (rn_buf.not_nil!.data_ptr.address & 7_u64) == 0_u64))
+      ln_w_ptr = (aligned_n && ln_buf) ? ln_buf.as_ptr(UInt64) : Pointer(UInt64).null
+      rn_w_ptr = (aligned_n && rn_buf) ? rn_buf.as_ptr(UInt64) : Pointer(UInt64).null
+      ln_ptr = ln_buf.try(&.data_ptr)
+      ln_len = ln_buf ? ln_buf.byte_length : 0_i64
+      ln_off = lv ? lv.bit_offset.to_i64 : 0_i64
+      rn_ptr = rn_buf.try(&.data_ptr)
+      rn_len = rn_buf ? rn_buf.byte_length : 0_i64
+      rn_off = rv ? rv.bit_offset.to_i64 : 0_i64
+
+      full_words.times do |w|
+        base = w << 6
+        bo = base.to_i64
+        ln_w = if aligned_n
+                 ln_w_ptr.null? ? UInt64::MAX : ln_w_ptr[w]
                else
-                 {% if T == Float32 || T == Float64 %}
-                   a = l_ptr[i]
-                   b = r_ptr[i]
-                   (a.nan? && b.nan?) || a == b
-                 {% else %}
-                   l_ptr[i] == r_ptr[i]
-                 {% end %}
+                 ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bo) : UInt64::MAX
                end
-        val_ptr[i >> 3] |= (1_u8 << (i & 7)) if (distinct ? !same : same)
+        rn_w = if aligned_n
+                 rn_w_ptr.null? ? UInt64::MAX : rn_w_ptr[w]
+               else
+                 rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bo) : UInt64::MAX
+               end
+
+        eq_w = 0_u64
+        64.times do |bit|
+          c = {% if T == Float32 || T == Float64 %}
+                begin
+                  a = l_ptr[base + bit]
+                  b = r_ptr[base + bit]
+                  (a.nan? && b.nan?) || a == b
+                end
+              {% else %}
+                l_ptr[base + bit] == r_ptr[base + bit]
+              {% end %}
+          eq_w |= (c ? 1_u64 : 0_u64) << bit
+        end
+        same_w = (~ln_w & ~rn_w) | (ln_w & rn_w & eq_w)
+        out_words[w] = distinct ? ~same_w : same_w
+      end
+
+      if rem > 0
+        base = full_words << 6
+        bo = base.to_i64
+        ln_w = ln_ptr ? ValidityBitmap.read_word_at(ln_ptr, ln_len, ln_off + bo) : UInt64::MAX
+        rn_w = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bo) : UInt64::MAX
+        eq_w = 0_u64
+        rem.times do |bit|
+          c = {% if T == Float32 || T == Float64 %}
+                begin
+                  a = l_ptr[base + bit]
+                  b = r_ptr[base + bit]
+                  (a.nan? && b.nan?) || a == b
+                end
+              {% else %}
+                l_ptr[base + bit] == r_ptr[base + bit]
+              {% end %}
+          eq_w |= (c ? 1_u64 : 0_u64) << bit
+        end
+        same_w = (~ln_w & ~rn_w) | (ln_w & rn_w & eq_w)
+        mask = (1_u64 << rem) - 1_u64
+        out_words[full_words] = (distinct ? ~same_w : same_w) & mask
       end
     end
 
@@ -1283,24 +1388,42 @@ module Arrow
       full_words = len >> 6
       rem = len & 63
 
-      full_words.times do |w|
-        base = w << 6
-        word = 0_u64
-        64.times do |bit|
-          if yield(l_ptr[base + bit], r_ptr[base + bit])
-            word |= (1_u64 << bit)
+      {% if T == Float32 || T == Float64 %}
+        full_words.times do |w|
+          base = w << 6
+          word = 0_u64
+          64.times do |bit|
+            word |= (yield(l_ptr[base + bit], r_ptr[base + bit]) ? 1_u64 : 0_u64) << bit
           end
+          out_words[w] = word
         end
-        out_words[w] = word
-      end
+      {% else %}
+        full_words.times do |w|
+          base = w << 6
+          word = 0_u64
+          b = 0
+          while b < 64
+            c0 = yield(l_ptr[base + b], r_ptr[base + b]) ? 1_u64 : 0_u64
+            c1 = yield(l_ptr[base + b + 1], r_ptr[base + b + 1]) ? 2_u64 : 0_u64
+            c2 = yield(l_ptr[base + b + 2], r_ptr[base + b + 2]) ? 4_u64 : 0_u64
+            c3 = yield(l_ptr[base + b + 3], r_ptr[base + b + 3]) ? 8_u64 : 0_u64
+            c4 = yield(l_ptr[base + b + 4], r_ptr[base + b + 4]) ? 16_u64 : 0_u64
+            c5 = yield(l_ptr[base + b + 5], r_ptr[base + b + 5]) ? 32_u64 : 0_u64
+            c6 = yield(l_ptr[base + b + 6], r_ptr[base + b + 6]) ? 64_u64 : 0_u64
+            c7 = yield(l_ptr[base + b + 7], r_ptr[base + b + 7]) ? 128_u64 : 0_u64
+            byte = c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7
+            word |= byte << b
+            b += 8
+          end
+          out_words[w] = word
+        end
+      {% end %}
 
       if rem > 0
         base = full_words << 6
         word = 0_u64
         rem.times do |bit|
-          if yield(l_ptr[base + bit], r_ptr[base + bit])
-            word |= (1_u64 << bit)
-          end
+          word |= (yield(l_ptr[base + bit], r_ptr[base + bit]) ? 1_u64 : 0_u64) << bit
         end
         out_words[full_words] = word
       end
@@ -1319,10 +1442,19 @@ module Arrow
       full_words.times do |w|
         base = w << 6
         word = 0_u64
-        64.times do |bit|
-          if yield(l_ptr[base + bit], scalar)
-            word |= (1_u64 << bit)
-          end
+        b = 0
+        while b < 64
+          c0 = yield(l_ptr[base + b], scalar) ? 1_u64 : 0_u64
+          c1 = yield(l_ptr[base + b + 1], scalar) ? 2_u64 : 0_u64
+          c2 = yield(l_ptr[base + b + 2], scalar) ? 4_u64 : 0_u64
+          c3 = yield(l_ptr[base + b + 3], scalar) ? 8_u64 : 0_u64
+          c4 = yield(l_ptr[base + b + 4], scalar) ? 16_u64 : 0_u64
+          c5 = yield(l_ptr[base + b + 5], scalar) ? 32_u64 : 0_u64
+          c6 = yield(l_ptr[base + b + 6], scalar) ? 64_u64 : 0_u64
+          c7 = yield(l_ptr[base + b + 7], scalar) ? 128_u64 : 0_u64
+          byte = c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7
+          word |= byte << b
+          b += 8
         end
         out_words[w] = word
       end
@@ -1331,9 +1463,7 @@ module Arrow
         base = full_words << 6
         word = 0_u64
         rem.times do |bit|
-          if yield(l_ptr[base + bit], scalar)
-            word |= (1_u64 << bit)
-          end
+          word |= (yield(l_ptr[base + bit], scalar) ? 1_u64 : 0_u64) << bit
         end
         out_words[full_words] = word
       end

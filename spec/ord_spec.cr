@@ -265,4 +265,57 @@ describe "Arrow Comparison & Distinct Kernels" do
       m1.release
     end
   end
+
+  it "evaluates multi-word nullable is_distinct_from and Utf8View comparisons across > 64 rows" do
+    with_checked_pool do |pool|
+      n = 200
+      a_vals = Array(Int64?).new(n) { |i| i % 7 == 0 ? nil : (i % 13).to_i64 }
+      b_vals = Array(Int64?).new(n) { |i| i % 11 == 0 ? nil : (i % 13).to_i64 }
+      a = Arrow::Int64Array.from_nullable(a_vals, pool: pool)
+      b = Arrow::Int64Array.from_nullable(b_vals, pool: pool)
+
+      d = K.is_distinct_from(a, b, pool)
+      nd = K.is_not_distinct_from(a, b, pool)
+      n.times do |i|
+        same = a_vals[i] == b_vals[i]
+        d[i].should eq(!same)
+        nd[i].should eq(same)
+      end
+      nd.release
+      d.release
+      b.release
+      a.release
+
+      # Multi-word Utf8View array and scalar comparisons (inline + outline + nulls)
+      s1_vals = Array(String?).new(n) { |i| i % 10 == 0 ? nil : (i.even? ? "k#{i.to_s.rjust(4, '0')}" : "long-string-prefix-#{i.to_s.rjust(4, '0')}") }
+      s2_vals = Array(String?).new(n) { |i| i % 15 == 0 ? nil : (i % 3 == 0 ? "k#{i.to_s.rjust(4, '0')}" : "long-string-prefix-#{(i + 1).to_s.rjust(4, '0')}") }
+      s1 = Arrow::Utf8ViewArray.from_nullable(s1_vals, pool: pool)
+      s2 = Arrow::Utf8ViewArray.from_nullable(s2_vals, pool: pool)
+
+      slt = K.compare(s1, s2, K::ComparisonOp::Lt, pool)
+      seq = K.compare(s1, s2, K::ComparisonOp::Eq, pool)
+      sclt = K.compare_utf8_scalar(s1, "k0100", K::ComparisonOp::Lt, pool)
+      n.times do |i|
+        av = s1_vals[i]
+        bv = s2_vals[i]
+        if av.nil? || bv.nil?
+          slt[i].should be_nil
+          seq[i].should be_nil
+        else
+          slt[i].should eq(av < bv)
+          seq[i].should eq(av == bv)
+        end
+        if av.nil?
+          sclt[i].should be_nil
+        else
+          sclt[i].should eq(av < "k0100")
+        end
+      end
+      sclt.release
+      seq.release
+      slt.release
+      s2.release
+      s1.release
+    end
+  end
 end
