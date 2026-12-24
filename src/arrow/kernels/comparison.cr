@@ -1,15 +1,33 @@
 require "arrow-array"
 
 module Arrow
+  # Vectorized array-vs-array, array-vs-scalar, and SQL `IS [NOT] DISTINCT FROM`
+  # comparison kernels producing bit-packed `Arrow::BooleanArray` results.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # vals = Arrow::Int64Array.from_values([1_i64, 5_i64, 10_i64], pool: pool)
+  # mask = Arrow::Kernels.compare_scalar(vals, 5_i64, Arrow::Kernels::ComparisonOp::Gte, pool: pool)
+  # mask.to_a # => [false, true, true]
+  # mask.release
+  # vals.release
+  # ```
   module Kernels
     extend self
 
+    # Binary relational comparison operator for `Kernels.compare` and `Kernels.compare_scalar`.
     enum ComparisonOp : UInt8
+      # Equal (`==`).
       Eq
+      # Not equal (`!=`).
       Neq
+      # Less than (`<`).
       Lt
+      # Less than or equal (`<=`).
       Lte
+      # Greater than (`>`).
       Gt
+      # Greater than or equal (`>=`).
       Gte
     end
 
@@ -449,6 +467,7 @@ module Arrow
       compare_view_scalar(left, scalar, op, pool)
     end
 
+    # Fast `BinaryViewArray` comparison against a `Bytes` scalar.
     def compare_scalar(
       left : BinaryViewArray,
       scalar : Bytes,
@@ -484,59 +503,72 @@ module Arrow
       eval_distinct(left, right, distinct: false, pool: pool)
     end
 
-    # Convenience wrappers
+    # Convenience equality comparison (`a == b`) for `PrimitiveArray(T)`.
     def eq(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Eq, pool)
     end
 
+    # Convenience inequality comparison (`a != b`) for `PrimitiveArray(T)`.
     def neq(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Neq, pool)
     end
 
+    # Convenience less-than comparison (`a < b`) for `PrimitiveArray(T)`.
     def lt(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Lt, pool)
     end
 
+    # Convenience less-than-or-equal comparison (`a <= b`) for `PrimitiveArray(T)`.
     def lte(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Lte, pool)
     end
 
+    # Convenience greater-than comparison (`a > b`) for `PrimitiveArray(T)`.
     def gt(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Gt, pool)
     end
 
+    # Convenience greater-than-or-equal comparison (`a >= b`) for `PrimitiveArray(T)`.
     def gte(a : PrimitiveArray(T), b : PrimitiveArray(T), pool : MemoryPool = MemoryPool.default) forall T
       compare(a, b, ComparisonOp::Gte, pool)
     end
 
+    # Convenience equality comparison (`a == b`) for `BooleanArray`.
     def eq(a : BooleanArray, b : BooleanArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Eq, pool)
     end
 
+    # Convenience inequality comparison (`a != b`) for `BooleanArray`.
     def neq(a : BooleanArray, b : BooleanArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Neq, pool)
     end
 
+    # Convenience equality comparison (`a == b`) for `Utf8ViewArray`.
     def eq(a : Utf8ViewArray, b : Utf8ViewArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Eq, pool)
     end
 
+    # Convenience inequality comparison (`a != b`) for `Utf8ViewArray`.
     def neq(a : Utf8ViewArray, b : Utf8ViewArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Neq, pool)
     end
 
+    # Convenience equality comparison (`a == b`) for `BinaryViewArray`.
     def eq(a : BinaryViewArray, b : BinaryViewArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Eq, pool)
     end
 
+    # Convenience inequality comparison (`a != b`) for `BinaryViewArray`.
     def neq(a : BinaryViewArray, b : BinaryViewArray, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Neq, pool)
     end
 
+    # Convenience equality comparison (`a == b`) for `Decimal128Array`.
     def eq(a : Decimal128Array, b : Decimal128Array, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Eq, pool)
     end
 
+    # Convenience inequality comparison (`a != b`) for `Decimal128Array`.
     def neq(a : Decimal128Array, b : Decimal128Array, pool : MemoryPool = MemoryPool.default)
       compare(a, b, ComparisonOp::Neq, pool)
     end
