@@ -18,7 +18,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-ord:
     github: arrow-cr/arrow-ord
-    branch: main
+    version: ~> 1.0.0
 ```
 
 ## Quick Example
