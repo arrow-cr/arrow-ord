@@ -33,6 +33,11 @@ module Arrow
 
     # Vectorized primitive array vs primitive array comparison.
     # Packs 64 comparison outcomes directly into each `UInt64` bitmap word.
+    #
+    # Timestamps, and durations, of different units are compared exactly. A time zone
+    # does not change the instant a timestamp stands for, so zones are not compared
+    # and a timestamp without zone counts as UTC. Comparing a duration with a
+    # timestamp raises `Arrow::TypeError`.
     def compare(
       left : PrimitiveArray(T),
       right : PrimitiveArray(T),
@@ -40,6 +45,8 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : BooleanArray forall T
       raise ArgumentError.new("Array length mismatch: #{left.length} vs #{right.length}") unless left.length == right.length
+      return compare_decimals(left, right, op, pool) if mixed_decimals?(left.data_type, right.data_type)
+      return compare_ticks(left, right, op, pool) if mixed_time_units?(left.data_type, right.data_type)
 
       len = left.length
       words = ValidityBitmap.words_for_bits(len)
@@ -72,6 +79,24 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
+    end
+
+    # Compares a date column with a timestamp column; a date stands for its midnight (UTC).
+    # Raises `Arrow::TypeError` for any other pair of physical types.
+    def compare(
+      left : PrimitiveArray(L),
+      right : PrimitiveArray(R),
+      op : ComparisonOp,
+      pool : MemoryPool = MemoryPool.default,
+    ) : BooleanArray forall L, R
+      raise ArgumentError.new("Array length mismatch: #{left.length} vs #{right.length}") unless left.length == right.length
+      return compare_decimals(left, right, op, pool) if mixed_decimals?(left.data_type, right.data_type)
+      unless mixed_time_units?(left.data_type, right.data_type)
+        raise TypeError.new("Cannot compare #{left.data_type} with #{right.data_type}: cast one side first")
+      end
+      compare_ticks(left, right, op, pool)
     end
 
     # Vectorized word-wise 64-bit Boolean vs Boolean comparison (`false < true`, propagates nulls).
@@ -179,6 +204,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     # Word-wise 64-bit Boolean array vs scalar comparison.
@@ -264,6 +291,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left)
     end
 
     # Utf8View vs Utf8View comparison using inline/prefix fast paths.
@@ -366,6 +395,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     # Decimal128 array vs Int128 scalar (same scale as `left`) comparison.
@@ -405,6 +436,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left)
     end
 
     # Vectorized primitive array vs scalar comparison (no scalar broadcast allocation).
@@ -444,6 +477,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left)
     end
 
     # Fast `Utf8ViewArray` comparison against a string literal using
@@ -644,6 +679,76 @@ module Arrow
       lb.size <=> target.size
     end
 
+    # Whether two non-inline tails of `len` bytes are equal; short ones are compared
+    # word by word, which beats a call to `memcmp`.
+    @[AlwaysInline]
+    private def view_tails_equal?(a : Pointer(UInt8), b : Pointer(UInt8), len : Int32) : Bool
+      if 8 <= len <= 32
+        # Four overlapping words cover every length without a branch on it.
+        last = len &- 8
+        second = Math.min(8, last)
+        third = Math.max(last &- 8, 0)
+        diff = load_word(a) ^ load_word(b)
+        diff |= load_word(a + second) ^ load_word(b + second)
+        diff |= load_word(a + third) ^ load_word(b + third)
+        diff |= load_word(a + last) ^ load_word(b + last)
+        return diff == 0
+      end
+      AlignedLibC.memcmp(a.as(Void*), b.as(Void*), len.to_u64) == 0
+    end
+
+    @[AlwaysInline]
+    private def load_word(ptr : Pointer(UInt8)) : UInt64
+      word = uninitialized UInt64
+      Intrinsics.memcpy(pointerof(word).as(Void*), ptr.as(Void*), 8_u64, false)
+      word
+    end
+
+    @[AlwaysInline]
+    private def word_to_be(word : UInt64) : UInt64
+      {% if flag?(:big_endian) %}
+        word
+      {% else %}
+        Intrinsics.bswap64(word)
+      {% end %}
+    end
+
+    # Orders inline views like their bytes: 12 bytes of text, then the length.
+    @[AlwaysInline]
+    private def inline_view_key(view : StringView) : UInt128
+      tail = pointerof(view).as(Pointer(UInt64))[1]
+      (prefix_to_be(view.prefix).to_u128! << 96) | (word_to_be(tail).to_u128! << 32) | view.length.to_u32!
+    end
+
+    # Pointer to byte 4 of the text of a view.
+    @[AlwaysInline]
+    private def view_tail(view : Pointer(StringView), buffers : Pointer(Pointer(UInt8))) : Pointer(UInt8)
+      if view.value.length <= StringView::INLINE_MAX_LEN
+        view.as(Pointer(UInt8)) + 8
+      else
+        buffers[view.value.buffer_index] + view.value.buffer_offset + 4
+      end
+    end
+
+    # `memcmp` of the texts after their common first 4 bytes, then by length.
+    @[AlwaysInline]
+    private def view_tails_cmp(a : Pointer(UInt8), a_len : Int32, b : Pointer(UInt8), b_len : Int32) : Int32
+      rest = Math.min(a_len, b_len) &- 4
+      if rest >= 8
+        a_word = word_to_be(load_word(a))
+        b_word = word_to_be(load_word(b))
+        return a_word < b_word ? -1 : 1 if a_word != b_word
+        a += 8
+        b += 8
+        rest &-= 8
+      end
+      if rest > 0
+        order = AlignedLibC.memcmp(a.as(Void*), b.as(Void*), rest.to_u64)
+        return order if order != 0
+      end
+      a_len <=> b_len
+    end
+
     @[AlwaysInline]
     private def view_bytes_equal_fast?(
       lv : StringView,
@@ -657,7 +762,7 @@ module Arrow
       else
         lp = l_bptrs[lv.buffer_index] + lv.buffer_offset + 4
         rp = r_bptrs[rv.buffer_index] + rv.buffer_offset + 4
-        AlignedLibC.memcmp(lp.as(Void*), rp.as(Void*), (lv.length - 4).to_u64) == 0
+        view_tails_equal?(lp, rp, lv.length &- 4)
       end
     end
 
@@ -670,28 +775,13 @@ module Arrow
     ) : Int32
       lv = lv_ptr.value
       rv = rv_ptr.value
+      if lv.length <= StringView::INLINE_MAX_LEN && rv.length <= StringView::INLINE_MAX_LEN
+        return inline_view_key(lv) <=> inline_view_key(rv)
+      end
       l_be = prefix_to_be(lv.prefix)
       r_be = prefix_to_be(rv.prefix)
       return l_be < r_be ? -1 : 1 if l_be != r_be
-      llen = lv.length
-      rlen = rv.length
-      if llen <= StringView::INLINE_MAX_LEN && rlen <= StringView::INLINE_MAX_LEN
-        la = prefix_to_be(lv.word_a.to_u32!)
-        ra = prefix_to_be(rv.word_a.to_u32!)
-        return la < ra ? -1 : 1 if la != ra
-        lb = prefix_to_be(lv.word_b.to_u32!)
-        rb = prefix_to_be(rv.word_b.to_u32!)
-        return lb < rb ? -1 : 1 if lb != rb
-        return llen <=> rlen
-      end
-      min_len = llen < rlen ? llen : rlen
-      if min_len > 4
-        lp = llen <= StringView::INLINE_MAX_LEN ? (lv_ptr.as(Pointer(UInt8)) + 8) : (l_bptrs[lv.buffer_index] + lv.buffer_offset + 4)
-        rp = rlen <= StringView::INLINE_MAX_LEN ? (rv_ptr.as(Pointer(UInt8)) + 8) : (r_bptrs[rv.buffer_index] + rv.buffer_offset + 4)
-        cmp = AlignedLibC.memcmp(lp.as(Void*), rp.as(Void*), (min_len - 4).to_u64)
-        return cmp if cmp != 0
-      end
-      llen <=> rlen
+      view_tails_cmp(view_tail(lv_ptr, l_bptrs), lv.length, view_tail(rv_ptr, r_bptrs), rv.length)
     end
 
     @[AlwaysInline]
@@ -701,27 +791,15 @@ module Arrow
       target_ptr : Pointer(UInt8),
       target_len : Int32,
       target_prefix_be : UInt32,
-      target_word_a_be : UInt32,
-      target_word_b_be : UInt32,
+      target_key : UInt128,
     ) : Int32
       lv = lv_ptr.value
+      if lv.length <= StringView::INLINE_MAX_LEN && target_len <= StringView::INLINE_MAX_LEN
+        return inline_view_key(lv) <=> target_key
+      end
       l_be = prefix_to_be(lv.prefix)
       return l_be < target_prefix_be ? -1 : 1 if l_be != target_prefix_be
-      llen = lv.length
-      if llen <= StringView::INLINE_MAX_LEN && target_len <= StringView::INLINE_MAX_LEN
-        la = prefix_to_be(lv.word_a.to_u32!)
-        return la < target_word_a_be ? -1 : 1 if la != target_word_a_be
-        lb = prefix_to_be(lv.word_b.to_u32!)
-        return lb < target_word_b_be ? -1 : 1 if lb != target_word_b_be
-        return llen <=> target_len
-      end
-      min_len = llen < target_len ? llen : target_len
-      if min_len > 4
-        lp = llen <= StringView::INLINE_MAX_LEN ? (lv_ptr.as(Pointer(UInt8)) + 8) : (l_bptrs[lv.buffer_index] + lv.buffer_offset + 4)
-        cmp = AlignedLibC.memcmp(lp.as(Void*), (target_ptr + 4).as(Void*), (min_len - 4).to_u64)
-        return cmp if cmp != 0
-      end
-      llen <=> target_len
+      view_tails_cmp(view_tail(lv_ptr, l_bptrs), lv.length, target_ptr + 4, target_len)
     end
 
     private def pack_view_compare(
@@ -795,6 +873,8 @@ module Arrow
           out_words[full_words] = word
         end
       end
+    ensure
+      Arrow.keep_alive(lv_valid, rv_valid)
     end
 
     private def compare_view_arrays(
@@ -848,6 +928,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     private def compare_view_scalar(
@@ -871,72 +953,60 @@ module Arrow
         l_bptrs = l_bufs ? l_bufs.to_unsafe : Pointer(Pointer(UInt8)).null
 
         target_prefix = 0_u32
-        target_wa = 0_u32
-        target_wb = 0_u32
         if target_len > 0
-          copy_len = target_len < 4 ? target_len : 4
-          Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target_ptr.as(Void*), copy_len.to_u64, false)
-        end
-        if target_len <= StringView::INLINE_MAX_LEN
-          if target_len > 4
-            c1 = target_len < 8 ? (target_len - 4) : 4
-            Intrinsics.memcpy(pointerof(target_wa).as(Void*), (target_ptr + 4).as(Void*), c1.to_u64, false)
-          end
-          if target_len > 8
-            c2 = target_len - 8
-            Intrinsics.memcpy(pointerof(target_wb).as(Void*), (target_ptr + 8).as(Void*), c2.to_u64, false)
-          end
+          Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target_ptr.as(Void*), Math.min(target_len, 4).to_u64, false)
         end
         target_prefix_be = prefix_to_be(target_prefix)
-        target_wa_be = prefix_to_be(target_wa)
-        target_wb_be = prefix_to_be(target_wb)
+        target_key = target_len <= StringView::INLINE_MAX_LEN ? inline_view_key(StringView.make_inline(target_ptr, target_len)) : 0_u128
 
         case op
         when .eq?
           if target_len <= StringView::INLINE_MAX_LEN
             tv = StringView.make_inline(target_ptr, target_len)
-            tv128 = pointerof(tv).as(Pointer(UInt128)).value
-            lv128 = left.views.as_ptr(UInt128)
-            pack_view_compare(len, out_words, lv_valid, nil) { |i| lv128[i] == tv128 }
+            tv_lo = pointerof(tv).as(Pointer(UInt64))[0]
+            tv_hi = pointerof(tv).as(Pointer(UInt64))[1]
+            lv64 = left.views.as_ptr(UInt64)
+            pack_view_compare(len, out_words, lv_valid, nil) { |i| ((lv64[2_i64 &* i] ^ tv_lo) | (lv64[2_i64 &* i &+ 1] ^ tv_hi)) == 0 }
           else
-            tail_len = (target_len - 4).to_u64
-            target_tail = (target_ptr + 4).as(Void*)
+            tail_len = target_len - 4
+            target_tail = target_ptr + 4
             pack_view_compare(len, out_words, lv_valid, nil) do |i|
               v = lv_ptr[i]
               v.length == target_len && v.prefix == target_prefix &&
-                AlignedLibC.memcmp((l_bptrs[v.buffer_index] + v.buffer_offset + 4).as(Void*), target_tail, tail_len) == 0
+                view_tails_equal?(l_bptrs[v.buffer_index] + v.buffer_offset + 4, target_tail, tail_len)
             end
           end
         when .neq?
           if target_len <= StringView::INLINE_MAX_LEN
             tv = StringView.make_inline(target_ptr, target_len)
-            tv128 = pointerof(tv).as(Pointer(UInt128)).value
-            lv128 = left.views.as_ptr(UInt128)
-            pack_view_compare(len, out_words, lv_valid, nil) { |i| lv128[i] != tv128 }
+            tv_lo = pointerof(tv).as(Pointer(UInt64))[0]
+            tv_hi = pointerof(tv).as(Pointer(UInt64))[1]
+            lv64 = left.views.as_ptr(UInt64)
+            pack_view_compare(len, out_words, lv_valid, nil) { |i| ((lv64[2_i64 &* i] ^ tv_lo) | (lv64[2_i64 &* i &+ 1] ^ tv_hi)) != 0 }
           else
-            tail_len = (target_len - 4).to_u64
-            target_tail = (target_ptr + 4).as(Void*)
+            tail_len = target_len - 4
+            target_tail = target_ptr + 4
             pack_view_compare(len, out_words, lv_valid, nil) do |i|
               v = lv_ptr[i]
               !(v.length == target_len && v.prefix == target_prefix &&
-                AlignedLibC.memcmp((l_bptrs[v.buffer_index] + v.buffer_offset + 4).as(Void*), target_tail, tail_len) == 0)
+                view_tails_equal?(l_bptrs[v.buffer_index] + v.buffer_offset + 4, target_tail, tail_len))
             end
           end
         when .lt?
           pack_view_compare(len, out_words, lv_valid, nil) do |i|
-            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) < 0
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_key) < 0
           end
         when .lte?
           pack_view_compare(len, out_words, lv_valid, nil) do |i|
-            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) <= 0
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_key) <= 0
           end
         when .gt?
           pack_view_compare(len, out_words, lv_valid, nil) do |i|
-            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) > 0
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_key) > 0
           end
         when .gte?
           pack_view_compare(len, out_words, lv_valid, nil) do |i|
-            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_wa_be, target_wb_be) >= 0
+            view_scalar_cmp_fast(lv_ptr + i, l_bptrs, target_ptr, target_len, target_prefix_be, target_key) >= 0
           end
         end
 
@@ -952,6 +1022,76 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(left)
+    end
+
+    # Whether the columns count time in different units, so their ticks must be scaled to
+    # compare. Raises if they measure different things.
+    private def mixed_time_units?(a : DataType, b : DataType) : Bool
+      a_ticks = nanoseconds_per_tick(a)
+      b_ticks = nanoseconds_per_tick(b)
+      return false unless a_ticks && b_ticks
+      if a.kind.duration? != b.kind.duration? || a.time? != b.time?
+        raise TypeError.new("Cannot compare #{a} with #{b}")
+      end
+      a_ticks != b_ticks
+    end
+
+    private def nanoseconds_per_tick(type : DataType) : Int64?
+      return 86_400_000_000_000_i64 if type.kind.date32?
+      return 1_000_000_i64 if type.kind.date64?
+      case type.time_unit
+      in Nil           then nil
+      in .second?      then 1_000_000_000_i64
+      in .millisecond? then 1_000_000_i64
+      in .microsecond? then 1_000_i64
+      in .nanosecond?  then 1_i64
+      end
+    end
+
+    # Factors that bring raw values of both types to the finer of their units.
+    private def common_tick_factors(a : DataType, b : DataType) : {Int64, Int64}
+      a_ticks = nanoseconds_per_tick(a) || 1_i64
+      b_ticks = nanoseconds_per_tick(b) || 1_i64
+      finer = Math.min(a_ticks, b_ticks)
+      {a_ticks // finer, b_ticks // finer}
+    end
+
+    # Compares in 128 bits, where scaling to the finer unit cannot overflow.
+    private def compare_ticks(
+      left : PrimitiveArray(L),
+      right : PrimitiveArray(R),
+      op : ComparisonOp,
+      pool : MemoryPool,
+    ) : BooleanArray forall L, R
+      {% if [Int32, Int64].includes?(L.resolve) && [Int32, Int64].includes?(R.resolve) %}
+        l_factor, r_factor = common_tick_factors(left.data_type, right.data_type)
+        l_ptr = left.to_slice.to_unsafe
+        r_ptr = right.to_slice.to_unsafe
+        out_valid = ValidityBitmap.combine(left.validity, right.validity, pool)
+        values = begin
+          ValidityBitmap.new_filled(left.length, false, pool)
+        rescue ex
+          out_valid.try(&.release)
+          raise ex
+        end
+        words = values.buffer.as_ptr(UInt64)
+        case op
+        {% for name, operator in {eq: "==", neq: "!=", lt: "<", lte: "<=", gt: ">", gte: ">="} %}
+          when .{{name}}?
+            pack_view_compare(left.length, words, nil, nil) do |i|
+              l_ptr[i].to_i128! &* l_factor {{operator.id}} r_ptr[i].to_i128! &* r_factor
+            end
+        {% end %}
+        end
+        # The bitmap was counted when all of its bits were unset.
+        BooleanArray.new(ValidityBitmap.new(values.buffer, 0, left.length), out_valid, left.length)
+      {% else %}
+        raise TypeError.new("Cannot compare #{left.data_type} with #{right.data_type}")
+      {% end %}
+    ensure
+      Arrow.keep_alive(left, right)
     end
 
     private def eval_distinct(
@@ -961,6 +1101,7 @@ module Arrow
       pool : MemoryPool,
     ) : BooleanArray
       raise ArgumentError.new("Array length mismatch: #{left.length} vs #{right.length}") unless left.length == right.length
+      by_cell = mixed_decimals?(left.data_type, right.data_type) || mixed_time_units?(left.data_type, right.data_type)
 
       len = left.length
       words = ValidityBitmap.words_for_bits(len)
@@ -971,46 +1112,10 @@ module Arrow
       begin
         if len > 0
           # Hoist type dispatch out of the row loop for all dense same-type arrays
-          case {left, right}
-          when {Int8Array, Int8Array}       then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {Int16Array, Int16Array}     then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {Int32Array, Int32Array}     then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {Int64Array, Int64Array}     then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {UInt8Array, UInt8Array}     then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {UInt16Array, UInt16Array}   then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {UInt32Array, UInt32Array}   then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {UInt64Array, UInt64Array}   then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {Float32Array, Float32Array} then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {Float64Array, Float64Array} then eval_distinct_primitive(left, right, distinct, val_buf)
-          when {BooleanArray, BooleanArray} then eval_distinct_boolean(left, right, distinct, val_buf)
-          when {Utf8ViewArray, Utf8ViewArray}
-            eval_distinct_views(left, right, distinct, val_buf)
-          when {BinaryViewArray, BinaryViewArray}
-            eval_distinct_views(left, right, distinct, val_buf)
-          when {Decimal128Array, Decimal128Array}
-            eval_distinct_decimal128(left, right, distinct, val_buf)
-          when {NullColumnArray, NullColumnArray}
-            unless distinct
-              AlignedLibC.memset(val_buf.data_ptr.as(Void*), 0xFF, byte_len.to_u64)
-              rem = len & 63
-              val_buf.as_ptr(UInt64)[len >> 6] &= (1_u64 << rem) - 1_u64 if rem > 0
-            end
+          if by_cell
+            eval_distinct_cells(left, right, distinct, val_buf)
           else
-            val_ptr = val_buf.data_ptr
-            len.times do |i|
-              ln = cell_null?(left, i)
-              rn = cell_null?(right, i)
-              same = if ln && rn
-                       true
-                     elsif ln || rn
-                       false
-                     else
-                       cells_equal?(left, i, right, i)
-                     end
-              if distinct ? !same : same
-                val_ptr[i >> 3] |= (1_u8 << (i & 7))
-              end
-            end
+            eval_distinct_typed(left, right, distinct, val_buf)
           end
         end
 
@@ -1024,6 +1129,55 @@ module Arrow
         end
         raise ex
       end
+    end
+
+    # Evaluates distinctness for columns whose values compare without conversion.
+    private def eval_distinct_typed(left : ColumnArray, right : ColumnArray, distinct : Bool, val_buf : AlignedBuffer) : Nil
+      {% begin %}
+      case {left, right}
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Int256) %}
+      when { {{name.id}}Array, {{name.id}}Array } then eval_distinct_primitive(left, right, distinct, val_buf)
+      {% end %}
+      when {BooleanArray, BooleanArray} then eval_distinct_boolean(left, right, distinct, val_buf)
+      when {Utf8ViewArray, Utf8ViewArray}
+        eval_distinct_views(left, right, distinct, val_buf)
+      when {BinaryViewArray, BinaryViewArray}
+        eval_distinct_views(left, right, distinct, val_buf)
+      when {Decimal128Array, Decimal128Array}
+        eval_distinct_decimal128(left, right, distinct, val_buf)
+      when {NullColumnArray, NullColumnArray}
+        unless distinct
+          AlignedLibC.memset(val_buf.data_ptr.as(Void*), 0xFF, val_buf.byte_length.to_u64)
+          rem = left.length & 63
+          val_buf.as_ptr(UInt64)[left.length >> 6] &= (1_u64 << rem) - 1_u64 if rem > 0
+        end
+      else
+        eval_distinct_cells(left, right, distinct, val_buf)
+      end
+      {% end %}
+    ensure
+      Arrow.keep_alive(val_buf)
+    end
+
+    # Evaluates distinctness one row at a time, looking through dictionaries, constants,
+    # runs, and unions.
+    private def eval_distinct_cells(left : ColumnArray, right : ColumnArray, distinct : Bool, val_buf : AlignedBuffer) : Nil
+      val_ptr = val_buf.data_ptr
+      if left.is_a?(ConstantArray) && right.is_a?(ConstantArray) && left.length > 1
+        eval_distinct_cells(left.value, right.value, distinct, val_buf)
+        if val_ptr[0] == 1
+          words = val_buf.as_ptr(UInt64).to_slice(ValidityBitmap.words_for_bits(left.length))
+          words.fill(UInt64::MAX)
+          words[-1] >>= 64 - (left.length & 63) if left.length & 63 != 0
+        end
+        return
+      end
+      left.length.times do |i|
+        same = cells_equal?(left, i, right, i)
+        val_ptr[i >> 3] |= (1_u8 << (i & 7)) if same != distinct
+      end
+    ensure
+      Arrow.keep_alive(val_buf)
     end
 
     private def eval_distinct_primitive(
@@ -1040,7 +1194,7 @@ module Arrow
       rv = right.validity
 
       if lv.nil? && rv.nil?
-        {% if T == Float32 || T == Float64 %}
+        {% if T == Float16 || T == Float32 || T == Float64 %}
           if distinct
             pack_compare_arrays(len, out_words, l_ptr, r_ptr) { |a, b| !((a.nan? && b.nan?) || a == b) }
           else
@@ -1089,7 +1243,7 @@ module Arrow
 
         eq_w = 0_u64
         64.times do |bit|
-          c = {% if T == Float32 || T == Float64 %}
+          c = {% if T == Float16 || T == Float32 || T == Float64 %}
                 begin
                   a = l_ptr[base + bit]
                   b = r_ptr[base + bit]
@@ -1111,7 +1265,7 @@ module Arrow
         rn_w = rn_ptr ? ValidityBitmap.read_word_at(rn_ptr, rn_len, rn_off + bo) : UInt64::MAX
         eq_w = 0_u64
         rem.times do |bit|
-          c = {% if T == Float32 || T == Float64 %}
+          c = {% if T == Float16 || T == Float32 || T == Float64 %}
                 begin
                   a = l_ptr[base + bit]
                   b = r_ptr[base + bit]
@@ -1126,6 +1280,8 @@ module Arrow
         mask = (1_u64 << rem) - 1_u64
         out_words[full_words] = (distinct ? ~same_w : same_w) & mask
       end
+    ensure
+      Arrow.keep_alive(val_buf, left, right)
     end
 
     private def eval_distinct_boolean(
@@ -1170,6 +1326,8 @@ module Arrow
       if rem > 0
         out_words[full_words] &= (1_u64 << rem) - 1_u64
       end
+    ensure
+      Arrow.keep_alive(left, right, val_buf)
     end
 
     private def eval_distinct_views(
@@ -1209,6 +1367,8 @@ module Arrow
           val_ptr[i >> 3] |= (1_u8 << (i & 7)) if (distinct ? !same : same)
         end
       end
+    ensure
+      Arrow.keep_alive(left, right, val_buf)
     end
 
     private def eval_distinct_decimal128(
@@ -1250,128 +1410,8 @@ module Arrow
                end
         val_ptr[i >> 3] |= (1_u8 << (i & 7)) if (distinct ? !same : same)
       end
-    end
-
-    private def cell_null?(arr : ColumnArray, idx : Int32) : Bool
-      return true if arr.null?(idx)
-      case arr
-      when ConstantArray
-        cell_null?(arr.value, 0)
-      when DictionaryArray
-        k = arr.key_at(idx)
-        if k < 0 || k >= arr.values.length
-          raise IndexOutOfBoundsError.new(
-            "Dictionary key #{k} out of bounds for dictionary size #{arr.values.length}"
-          )
-        end
-        cell_null?(arr.values, k)
-      else
-        false
-      end
-    end
-
-    private def cells_equal?(left_in : ColumnArray, li : Int32, right_in : ColumnArray, ri : Int32) : Bool
-      left : ColumnArray = left_in
-      right : ColumnArray = right_in
-      if left.is_a?(ConstantArray)
-        return cells_equal?(left.value, 0, right, ri)
-      end
-      if right.is_a?(ConstantArray)
-        return cells_equal?(left, li, right.value, 0)
-      end
-      if left.is_a?(DictionaryArray)
-        k = left.key_at(li)
-        if k < 0 || k >= left.values.length
-          raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{left.values.length}")
-        end
-        return cells_equal?(left.values, k, right, ri)
-      end
-      if right.is_a?(DictionaryArray)
-        k = right.key_at(ri)
-        if k < 0 || k >= right.values.length
-          raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{right.values.length}")
-        end
-        return cells_equal?(left, li, right.values, k)
-      end
-
-      case {left, right}
-      when {Int8Array, Int8Array}     then left.raw_value(li) == right.raw_value(ri)
-      when {Int16Array, Int16Array}   then left.raw_value(li) == right.raw_value(ri)
-      when {Int32Array, Int32Array}   then left.raw_value(li) == right.raw_value(ri)
-      when {Int64Array, Int64Array}   then left.raw_value(li) == right.raw_value(ri)
-      when {UInt8Array, UInt8Array}   then left.raw_value(li) == right.raw_value(ri)
-      when {UInt16Array, UInt16Array} then left.raw_value(li) == right.raw_value(ri)
-      when {UInt32Array, UInt32Array} then left.raw_value(li) == right.raw_value(ri)
-      when {UInt64Array, UInt64Array} then left.raw_value(li) == right.raw_value(ri)
-      when {Float32Array, Float32Array}
-        a = left.raw_value(li)
-        b = right.raw_value(ri)
-        (a.nan? && b.nan?) || a == b
-      when {Float64Array, Float64Array}
-        a = left.raw_value(li)
-        b = right.raw_value(ri)
-        (a.nan? && b.nan?) || a == b
-      when {BooleanArray, BooleanArray}
-        left.raw_value(li) == right.raw_value(ri)
-      when {Utf8ViewArray, Utf8ViewArray}
-        view_bytes_equal?(left, left.views_ptr[li], li, right, right.views_ptr[ri], ri)
-      when {BinaryViewArray, BinaryViewArray}
-        view_bytes_equal?(left, left.views_ptr[li], li, right, right.views_ptr[ri], ri)
-      when {Decimal128Array, Decimal128Array}
-        compare_scaled_i128(left.raw_value(li), left.scale.to_i32, right.raw_value(ri), right.scale.to_i32) == 0
-      when {IntervalArray, IntervalArray}
-        left[li] == right[ri]
-      when {NullColumnArray, NullColumnArray}
-        true
-      when {ListArray, ListArray}
-        ls, le = left.value_range(li)
-        rs, re = right.value_range(ri)
-        llen = le - ls
-        return false unless llen == re - rs
-        lvals = left.values
-        rvals = right.values
-        llen.times do |k|
-          ln = cell_null?(lvals, ls + k)
-          rn = cell_null?(rvals, rs + k)
-          next if ln && rn
-          return false if ln || rn
-          return false unless cells_equal?(lvals, ls + k, rvals, rs + k)
-        end
-        true
-      when {StructArray, StructArray}
-        unless left.field_count == right.field_count
-          raise UnsupportedError.new(
-            "is_distinct_from struct field count mismatch: #{left.field_count} vs #{right.field_count}"
-          )
-        end
-        left.field_count.times do |ci|
-          lc = left.children[ci]
-          rc = right.children[ci]
-          ln = cell_null?(lc, li)
-          rn = cell_null?(rc, ri)
-          next if ln && rn
-          return false if ln || rn
-          return false unless cells_equal?(lc, li, rc, ri)
-        end
-        true
-      when {MapArray, MapArray}
-        ls, le = left.entry_range(li)
-        rs, re = right.entry_range(ri)
-        llen = le - ls
-        return false unless llen == re - rs
-        lents = left.entries
-        rents = right.entries
-        llen.times do |k|
-          ln = cell_null?(lents, ls + k)
-          rn = cell_null?(rents, rs + k)
-          next if ln && rn
-          return false if ln || rn
-          return false unless cells_equal?(lents, ls + k, rents, rs + k)
-        end
-        true
-      else
-        raise UnsupportedError.new("is_distinct_from not supported for #{left.class} vs #{right.class}")
-      end
+    ensure
+      Arrow.keep_alive(val_buf, left, right)
     end
 
     private def compare_scaled_i128(a : Int128, a_scale : Int32, b : Int128, b_scale : Int32) : Int32
@@ -1420,7 +1460,7 @@ module Arrow
       full_words = len >> 6
       rem = len & 63
 
-      {% if T == Float32 || T == Float64 %}
+      {% if T == Float16 || T == Float32 || T == Float64 %}
         full_words.times do |w|
           base = w << 6
           word = 0_u64

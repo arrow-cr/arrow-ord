@@ -318,4 +318,134 @@ describe "Arrow Comparison & Distinct Kernels" do
       s1.release
     end
   end
+
+  it "compares instants of different time units exactly" do
+    with_checked_pool do |pool|
+      typed = ->(values : Array(Int64?), type : Arrow::DataType) do
+        raw = Arrow::Int64Array.from_nullable(values, pool: pool)
+        Arrow::Int64Array.new(raw.values, raw.length, raw.validity, type)
+      end
+      # Int64::MAX seconds do not fit nanoseconds, so scaling in 64 bits would wrap.
+      sec = typed.call([1_i64, 1_i64, -1_i64, Int64::MAX, Int64::MIN, nil] of Int64?, Arrow::DataType.timestamp(Arrow::TimeUnit::Second))
+      ns = typed.call([1_000_000_000_i64, 1_000_000_001_i64, -1_000_000_001_i64, Int64::MAX, Int64::MIN, 0_i64] of Int64?, Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond))
+      expected = {
+        K::ComparisonOp::Eq  => [true, false, false, false, false, nil],
+        K::ComparisonOp::Neq => [false, true, true, true, true, nil],
+        K::ComparisonOp::Lt  => [false, true, false, false, true, nil],
+        K::ComparisonOp::Lte => [true, true, false, false, true, nil],
+        K::ComparisonOp::Gt  => [false, false, true, true, false, nil],
+        K::ComparisonOp::Gte => [true, false, true, true, false, nil],
+      }
+      expected.each do |op, want|
+        res = K.compare(sec, ns, op, pool)
+        res.to_a.should eq(want)
+        res.release
+      end
+      distinct = K.is_distinct_from(sec, ns, pool)
+      distinct.to_a.should eq([false, true, true, true, true, true])
+      distinct.release
+
+      # Nested children follow the same rule.
+      wrap = ->(child : Arrow::Int64Array) { Arrow::StructArray.new(["t"], [child.retain] of Arrow::ColumnArray, child.length) }
+      sec_row, ns_row = wrap.call(sec), wrap.call(ns)
+      same = K.is_not_distinct_from(sec_row, ns_row, pool)
+      same.to_a.should eq([true, false, false, false, false, false])
+      same.release
+
+      # Same unit with a different zone, or a plain integer operand, compares ticks.
+      utc = typed.call([1_i64, 1_i64, -1_i64, Int64::MAX, Int64::MIN, nil] of Int64?, Arrow::DataType.timestamp(Arrow::TimeUnit::Second, "UTC"))
+      raw = typed.call([1_i64, 1_i64, -1_i64, Int64::MAX, Int64::MIN, nil] of Int64?, Arrow::DataType.int64)
+      [utc, raw].each do |other|
+        res = K.compare(sec, other, K::ComparisonOp::Eq, pool)
+        res.to_a.should eq([true, true, true, true, true, nil])
+        res.release
+      end
+
+      [sec_row, ns_row, sec, ns, utc, raw].each(&.release)
+    end
+  end
+
+  it "compares dates with timestamps as midnight and rejects unrelated temporal types" do
+    with_checked_pool do |pool|
+      days = Arrow::Int32Array.from_nullable([0, 1, -1, Int32::MAX, nil], pool: pool)
+      date = Arrow::Int32Array.new(days.values, 5, days.validity, Arrow::DataType.date32)
+      ticks = Arrow::Int64Array.from_values([0_i64, 86_400_001_i64, -86_400_001_i64, Int64::MAX, 0_i64], pool: pool)
+      ms = Arrow::Int64Array.new(ticks.values, 5, nil, Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond))
+
+      res = K.compare(date, ms, K::ComparisonOp::Lt, pool)
+      res.to_a.should eq([false, true, false, true, nil])
+      res.release
+      res = K.compare(ms, date, K::ComparisonOp::Lt, pool)
+      res.to_a.should eq([false, false, true, false, nil])
+      res.release
+      res = K.is_not_distinct_from(date, ms, pool)
+      res.to_a.should eq([true, false, false, false, false])
+      res.release
+
+      dur = Arrow::Int64Array.new(ticks.values.retain, 5, nil, Arrow::DataType.duration(Arrow::TimeUnit::Millisecond))
+      expect_raises(Arrow::TypeError, /duration/i) { K.compare(ms, dur, K::ComparisonOp::Eq, pool) }
+      expect_raises(Arrow::TypeError, /duration/i) { K.is_distinct_from(dur, ms, pool) }
+      expect_raises(Arrow::TypeError, /duration/i) { K.compare(date, dur, K::ComparisonOp::Eq, pool) }
+      expect_raises(Arrow::TypeError) { K.compare(date, Arrow::Int64Array.new(ticks.values, 5, nil), K::ComparisonOp::Eq, pool) }
+      [dur, ms, date].each(&.release)
+    end
+  end
+
+  it "orders strings of every length and shared prefix like their bytes" do
+    with_checked_pool do |pool|
+      words = [""] of String
+      ["a", "abcd", "abcdefgh", "abcdefghijkl", "abcdefghijklmnopqrst"].each do |stem|
+        ["", "\0", "\0\0", "a", "z", "\u{ff}"].each { |tail| words << stem + tail << stem + tail + "0123456789abcdef" }
+      end
+      pairs = words.cartesian_product(words)
+      left = Arrow::Utf8ViewArray.from_values(pairs.map(&.[0]), pool: pool)
+      right = Arrow::Utf8ViewArray.from_values(pairs.map(&.[1]), pool: pool)
+      K::ComparisonOp.each do |op|
+        check = ->(a : String, b : String) do
+          order = a <=> b
+          case op
+          in .eq?  then order == 0
+          in .neq? then order != 0
+          in .lt?  then order < 0
+          in .lte? then order <= 0
+          in .gt?  then order > 0
+          in .gte? then order >= 0
+          end
+        end
+        res = K.compare(left, right, op, pool)
+        res.to_a.should eq(pairs.map { |a, b| check.call(a, b) })
+        res.release
+        words.each do |word|
+          res = K.compare_utf8_scalar(left, word, op, pool)
+          res.to_a.should eq(pairs.map { |a, _| check.call(a, word) })
+          res.release
+        end
+      end
+      right.release
+      left.release
+    end
+  end
+
+  it "tests constant columns for distinctness once for all rows" do
+    pool = Arrow::MemoryPool.new
+    five, six = {5_i64, 6_i64}.map { |v| Arrow::Int64Array.from_values([v], pool: pool) }
+    [1, 2, 63, 64, 65, 200].each do |length|
+      a = Arrow::ConstantArray.new(five.retain, length)
+      b = Arrow::ConstantArray.new(six.retain, length)
+      { {a, a, false}, {a, b, true} }.each do |left, right, expected|
+        distinct = K.is_distinct_from(left, right, pool)
+        same = K.is_not_distinct_from(left, right, pool)
+        distinct.to_a.should eq([expected] * length)
+        same.to_a.should eq([!expected] * length)
+        same.true_count.should eq(expected ? 0 : length)
+        distinct.release
+        same.release
+      end
+      a.release
+      b.release
+    end
+    five.release
+    six.release
+    pool.used_bytes.should eq(0)
+  end
 end
